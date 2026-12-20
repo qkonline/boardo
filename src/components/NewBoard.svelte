@@ -4,11 +4,23 @@
   import HuePicker from './HuePicker.svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
+  import { MAX_FILE } from '../lib/transfer';
 
   let name = $state('');
   let hue = $state<Hue>('cyan');
   let busy = $state(false);
   let error = $state('');
+  let picker: HTMLInputElement | null = $state(null);
+
+  /** Start from a file (R3.8d): read here, then the import sheet shows what the board will have. */
+  async function fromFile(f: File | undefined) {
+    if (!f) return;
+    if (f.size > MAX_FILE) {
+      error = 'This file is over 5 MB. Split it into smaller files.';
+      return;
+    }
+    app.openImport(null, null, { text: await f.text(), name: f.name });
+  }
 
   async function create(e: Event) {
     e.preventDefault();
@@ -39,6 +51,14 @@
     <p class="note">You'll be its admin, and can invite people from the board.</p>
     {#if error}<p class="err" role="alert">{error}</p>{/if}
     <button class="key ink" type="submit" disabled={busy || !name.trim()}>Create board</button>
+    <button type="button" class="btn ghost from" onclick={() => picker?.click()}><Icon name="file" /> Start from a file</button>
+    <input
+      bind:this={picker}
+      type="file"
+      accept=".csv,.tsv,.json,.txt,.md,text/csv,application/json,text/plain"
+      hidden
+      onchange={(e) => void fromFile(e.currentTarget.files?.[0])}
+    />
   </form>
 </Sheet>
 
@@ -70,5 +90,8 @@
   }
   .key {
     margin-top: 6px;
+  }
+  .from {
+    justify-self: center;
   }
 </style>

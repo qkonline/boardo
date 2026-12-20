@@ -11,7 +11,7 @@
 import type { Screen } from './store.svelte';
 
 /** Board settings' tabs; Look is the first and has no word of its own in the address. */
-export const SETTINGS_TABS = ['look', 'cards', 'people', 'fields', 'leave'] as const;
+export const SETTINGS_TABS = ['look', 'cards', 'people', 'fields', 'import', 'leave'] as const;
 export type SettingsTab = (typeof SETTINGS_TABS)[number];
 
 export interface Route {

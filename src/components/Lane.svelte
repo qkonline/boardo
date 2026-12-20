@@ -44,12 +44,23 @@
   });
   const others = $derived(slots.filter((s) => s >= 0).length);
 
-  async function add(e?: Event) {
+  /** Several lines pasted in: a card each (R3.8e), unless asked for one card. */
+  const lines = $derived(title.split(/\r?\n/).map((l) => l.replace(/^\s*(?:[-*•+]|\d+[.)])\s+/, '').trim()).filter(Boolean));
+  const MANY = 200;
+
+  async function add(e?: Event, one = false) {
     e?.preventDefault();
     const t = title.trim();
     if (!t) return;
-    title = '';
-    await app.addCard(b.id, col.id, t);
+    if (!one && lines.length > 1) {
+      if (lines.length > MANY) return;
+      const titles = lines;
+      title = '';
+      await app.addCards(b.id, col.id, titles);
+    } else {
+      title = '';
+      await app.addCard(b.id, col.id, one ? t.replace(/\s*\n\s*/g, ' ') : t);
+    }
     queueMicrotask(() => {
       input?.focus();
       list?.scrollTo({ top: list.scrollHeight });
@@ -98,15 +109,24 @@
           rows="2"
           placeholder="What needs doing?"
           aria-label="New card title"
-          maxlength="300"
+          maxlength={lines.length > 1 ? 30000 : 300}
           bind:value={title}
           bind:this={input}
           onkeydown={key}
           onblur={() => !title.trim() && (adding = false)}
         ></textarea>
+        {#if lines.length > MANY}
+          <p class="many">That's {lines.length} lines. To add more than {MANY} cards, use Import cards in this column's menu.</p>
+        {/if}
         <div class="row">
-          <button class="key ink" type="submit" disabled={!title.trim()}>Add card</button>
-          <button class="btn ghost" type="button" onclick={() => ((adding = false), (title = ''))}>Cancel</button>
+          <button class="key ink" type="submit" disabled={!title.trim() || lines.length > MANY}
+            >{lines.length > 1 ? `Add ${lines.length} cards` : 'Add card'}</button
+          >
+          {#if lines.length > 1}
+            <button class="btn ghost" type="button" onclick={() => add(undefined, true)}>As one card</button>
+          {:else}
+            <button class="btn ghost" type="button" onclick={() => ((adding = false), (title = ''))}>Cancel</button>
+          {/if}
         </div>
       </form>
     {/if}
@@ -213,5 +233,10 @@
   .row {
     display: flex;
     gap: 8px;
+  }
+  .many {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--fs-14);
   }
 </style>

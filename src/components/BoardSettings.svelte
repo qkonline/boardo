@@ -34,6 +34,7 @@
     { id: 'cards', label: 'Cards', icon: 'boards', admin: true },
     { id: 'people', label: 'People', icon: 'people', admin: false },
     { id: 'fields', label: 'Fields', icon: 'field', admin: true },
+    { id: 'import', label: 'Import and export', icon: 'file', admin: false },
     { id: 'leave', label: 'Leave or delete', icon: 'trash', admin: false },
   ];
   // A member can only leave, so their last tab says just that.
@@ -405,6 +406,30 @@
         {:else if tab.id === 'fields'}
           <p class="note">Every card in this board has these. Members fill them in; only admins change them.</p>
           <FieldsEditor {b} bind:order={fieldOrder} />
+        {:else if tab.id === 'import'}
+          <div class="card out-card">
+            <div class="what">
+              <b>Import cards</b>
+              <span>From a spreadsheet saved as CSV, a Boardo board file, or lines of text. You'll see what goes where before anything is added.</span>
+            </div>
+            <button class="btn" onclick={() => app.openImport(id)}><Icon name="plus" /> Import</button>
+          </div>
+          {#if admin}
+            <div class="card out-card">
+              <div class="what">
+                <b>Board file</b>
+                <span>Everything on {b.board?.name}: columns, cards, fields, statuses and people, with comments and the names of attachments (not the files). Import it to make the board again.</span>
+              </div>
+              <button class="btn" onclick={() => app.downloadBoard(id)}><Icon name="down" /> Download</button>
+            </div>
+            <div class="card out-card">
+              <div class="what">
+                <b>Spreadsheet</b>
+                <span>Every card as a row, for Excel or Google Sheets.</span>
+              </div>
+              <button class="btn" onclick={() => app.downloadCsv(id)}><Icon name="down" /> Download</button>
+            </div>
+          {/if}
         {:else if tab.id === 'leave'}
           <div class="card out-card">
             <div class="what">
@@ -423,15 +448,8 @@
           {#if admin}
             <div class="card out-card">
               <div class="what">
-                <b>Download {b.board?.name}</b>
-                <span>A file of its cards, comments, fields, people and log, as this device has them, with the names of its attachments (not the attachments themselves).</span>
-              </div>
-              <button class="btn" onclick={() => app.downloadBoard(id)}><Icon name="down" /> Download</button>
-            </div>
-            <div class="card out-card">
-              <div class="what">
                 <b>Delete {b.board?.name}</b>
-                <span>For everyone, with its cards, comments, files and log. This can't be undone. Download it first to keep a copy.</span>
+                <span>For everyone, with its cards, comments, files and log. This can't be undone. To keep a copy, download it first from Import and export.</span>
               </div>
               {#if armed === 'delete'}
                 <div class="row">

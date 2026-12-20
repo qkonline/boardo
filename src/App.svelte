@@ -11,6 +11,7 @@
   import MyCards from './components/MyCards.svelte';
   import NewBoard from './components/NewBoard.svelte';
   import Shortcuts from './components/Shortcuts.svelte';
+  import Import from './components/Import.svelte';
   import Settings from './components/Settings.svelte';
   import SignIn from './components/SignIn.svelte';
   import TabBar from './components/TabBar.svelte';
@@ -109,6 +110,8 @@
     <NewBoard />
   {:else if app.sheet === 'shortcuts'}
     <Shortcuts />
+  {:else if app.sheet === 'import' && app.importing}
+    <Import />
   {/if}
 {/if}
 

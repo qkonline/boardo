@@ -4,6 +4,7 @@
 
 import {
   between,
+  DEFAULT_FIELDS,
   type BoardRec,
   type CardRec,
   type ColumnRec,
@@ -22,6 +23,7 @@ import { fitImage } from './images';
 import { BoardState } from './board.svelte';
 import * as db from './db';
 import { splitRid } from './db';
+import { exportBoard, exportCsv, sampleCsv, type Resolved, type Source, type Target } from './transfer';
 import { draftWords, type KeptDraft } from './draft';
 import { Files } from './files.svelte';
 import { arrival, type Carried, MOVED_TO, moveUrl } from './move';
@@ -137,7 +139,9 @@ export class App {
   /** The card window's check before something outside it closes it (Back): false when it asked first. */
   cardGuard: (() => boolean) | null = null;
   /** Overlays: New board, invites to show after a link was opened. */
-  sheet = $state<'newBoard' | 'shortcuts' | null>(null);
+  sheet = $state<'newBoard' | 'shortcuts' | 'import' | null>(null);
+  /** What the import sheet adds to: a board (and the column picked for cards without one), or a new board from a file. */
+  importing = $state<{ board: string | null; column: string | null; file?: { text: string; name: string } } | null>(null);
   toast = $state<{ text: string; id: number; undo?: () => void } | null>(null);
   theme = $state<Theme>('auto');
   online = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
@@ -896,18 +900,103 @@ export class App {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  /** Everything on a board as a file (admins): its records as they are, and a list of its files. */
-  async downloadBoard(board: string): Promise<void> {
-    const name = this.boards.find((b) => b.id === board)?.name ?? 'board';
-    const out: Record<string, unknown[]> = {};
-    for (const r of await db.getRecords(board)) (out[r.kind] ??= []).push(r.data);
-    const body = { boardo: 1, board: name, exported: new Date().toISOString(), ...out };
-    const url = URL.createObjectURL(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }));
+  /** A board as its import and export see it (src/lib/transfer.ts). */
+  target(board: string): Target | null {
+    const b = this.data[board];
+    if (!b || !this.user) return null;
+    return { board: b.board, columns: b.columns, fields: b.fields, members: b.members, cards: [...b.card.values()], me: this.user.id, admin: this.isAdmin(board) };
+  }
+
+  private save(text: string, type: string, name: string): void {
+    const url = URL.createObjectURL(new Blob([text], { type }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'board'}-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = name;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  private fileName(board: string, ext: string): string {
+    const name = this.boards.find((b) => b.id === board)?.name ?? 'board';
+    return `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'board'}-${new Date().toISOString().slice(0, 10)}.${ext}`;
+  }
+
+  private source(board: string): Source {
+    const b = this.data[board];
+    return { board: b.board, columns: b.columns, fields: b.fields, members: b.members, cards: [...b.card.values()], comments: [...b.comment.values()], files: [...b.file.values()] };
+  }
+
+  /** The whole board as a board file (admins, R3.8c): read back in, it makes the board again. */
+  downloadBoard(board: string): void {
+    if (!this.data[board]) return;
+    this.save(JSON.stringify(exportBoard(this.source(board)), null, 2), 'application/json', this.fileName(board, 'json'));
+  }
+
+  /** Every card as a spreadsheet, a row each (admins, R3.8c). */
+  downloadCsv(board: string): void {
+    if (!this.data[board]) return;
+    this.save(exportCsv(this.source(board)), 'text/csv', this.fileName(board, 'csv'));
+  }
+
+  /** A spreadsheet to fill in, with this board's headings (R3.8a). */
+  downloadSample(board: string | null): void {
+    const b = board ? this.data[board] : null;
+    const text = sampleCsv(b ? { columns: b.columns, fields: b.fields, members: b.members } : { columns: [], fields: DEFAULT_FIELDS, members: [] }, this.user?.id);
+    this.save(text, 'text/csv', 'boardo-cards.csv');
+  }
+
+  openImport(board: string | null, column: string | null = null, file?: { text: string; name: string }): void {
+    this.importing = { board, column, file };
+    this.sheet = 'import';
+  }
+
+  /**
+   * Add what a file matched to (R3.8b): fields first, then columns, then cards. Undo archives the
+   * cards and takes away the columns it made (a card is deleted for good only from Archived).
+   */
+  async importInto(board: string, r: Resolved): Promise<void> {
+    await this.put(board, r.changes);
+    const n = r.cards.length;
+    const what = [n ? (n === 1 ? '1 card' : `${n.toLocaleString()} cards`) : '', r.newColumns.length ? (r.newColumns.length === 1 ? '1 column' : `${r.newColumns.length} columns`) : '']
+      .filter(Boolean)
+      .join(' and ');
+    const newCols = r.changes.filter((c) => c.kind === 'column').map((c) => c.key);
+    this.say(`Added ${what || 'nothing'}`, () => {
+      const b = this.data[board];
+      if (!b) return;
+      const back: { kind: Kind; key: string; data: unknown }[] = [];
+      for (const id of r.cards) {
+        const c = b.card.get(id);
+        if (c && !c.archived) back.push({ kind: 'card', key: id, data: { ...c, archived: true } });
+      }
+      // A column it made goes only when nothing else was added to it since.
+      for (const id of newCols)
+        if (b.column.has(id) && b.cardsIn(id).every((c) => r.cards.includes(c.id))) back.push({ kind: 'column', key: id, data: null });
+      void this.put(board, back).then(() => this.say(n ? 'Import undone. Its cards are in Archived.' : 'Import undone.'));
+    });
+  }
+
+  /** A new board from a board file, a spreadsheet or lines (R3.8d): made, then filled once it has arrived here. */
+  async importBoard(name: string, hue: Hue, into: (t: Target) => Resolved): Promise<void> {
+    const res = await call<{ board: BoardItem }>('/boards/create', { name, hue });
+    const id = res.board.id;
+    await this.setBoards([...this.boards, res.board]);
+    // Its first records (the default fields, its admin) come from the board: wait for them.
+    const until = Date.now() + 20_000;
+    while (!(this.data[id]?.field.has('status') && this.data[id]?.member.has(this.user!.id))) {
+      if (Date.now() > until) {
+        this.sheet = null;
+        this.go({ name: 'board', id });
+        throw new Error('The board was made, but it hasn’t reached this device yet. Import the file into it from Board settings.');
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const r = into(this.target(id)!);
+    await this.put(id, r.changes);
+    this.sheet = null;
+    this.importing = null;
+    this.go({ name: 'board', id });
+    this.say(`Made ${name} with ${r.cards.length === 1 ? '1 card' : `${r.cards.length.toLocaleString()} cards`}${r.archived ? `, ${r.archived} of them archived` : ''}`);
   }
 
   // ---------- the bell ----------
@@ -1017,6 +1106,28 @@ export class App {
     );
     await this.put(board, [{ kind: 'card', key: card.id, data: card }]);
     return card.id;
+  }
+
+  /** Several cards at once, a title each, at the end of a column (lines pasted into Add a card, R3.8e). Undo archives them. */
+  async addCards(board: string, columnId: string, titles: string[]): Promise<void> {
+    const b = this.data[board];
+    let last = b.cardsIn(columnId).at(-1)?.order;
+    const cards = titles.map((title) =>
+      withNewCardDefaults(
+        { id: newId(), columnId, order: (last = between(last, null)), title: title.trim().slice(0, 300), desc: '', values: {}, assignees: [], done: {}, archived: false, createdBy: this.user!.id, created: Date.now() },
+        b.board,
+        b.member.keys(),
+        b.statusField,
+      ),
+    );
+    await this.put(board, cards.map((c) => ({ kind: 'card' as Kind, key: c.id, data: c })));
+    this.say(`Added ${cards.length} cards`, () => {
+      const back = cards.flatMap((x) => {
+        const c = this.data[board]?.card.get(x.id);
+        return c && !c.archived ? [{ kind: 'card' as Kind, key: c.id, data: { ...c, archived: true } }] : [];
+      });
+      void this.put(board, back);
+    });
   }
 
   /** Change a card. Parts and status follow the completion rule here too, as the board will. */

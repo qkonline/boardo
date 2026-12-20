@@ -64,6 +64,14 @@
             >Move right <Icon name="right" /></button
           >
         </div>
+        <button
+          class="btn"
+          onclick={() => {
+            const at = colId;
+            onclose();
+            app.openImport(board, at);
+          }}><Icon name="file" /> Import cards</button
+        >
         {#if done}
           <button class="btn" onclick={archiveDone}><Icon name="archive" /> Archive {done === 1 ? '1 completed card' : `${done} completed cards`}</button>
         {/if}
