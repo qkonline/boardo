@@ -14,7 +14,10 @@ function cursor(rows: Row[]) {
   return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows[Symbol.iterator]() };
 }
 
-function sqlStorage(db: DatabaseSync) {
+/** Each statement's query plan, for tests that check a change never reads a whole table. */
+export type Plan = { query: string; args: unknown[]; plan: string };
+
+function sqlStorage(db: DatabaseSync, plans: Plan[]) {
   return {
     exec(query: string, ...b: unknown[]) {
       if (!b.length && query.split(';').filter((s) => s.trim()).length > 1) {
@@ -22,6 +25,8 @@ function sqlStorage(db: DatabaseSync) {
         return cursor([]);
       }
       const st = db.prepare(query);
+      if (/^\s*select\b/i.test(query))
+        plans.push({ query, args: b, plan: db.prepare('EXPLAIN QUERY PLAN ' + query).all(...(b as never[])).map((r) => r.detail).join(' | ') });
       if (/^\s*(select|with)\b/i.test(query) || /\breturning\b/i.test(query))
         return cursor(st.all(...(b as never[])).map((r) => ({ ...r })));
       st.run(...(b as never[]));
@@ -58,8 +63,9 @@ class FakeCtx {
   constructor(private waits: Promise<unknown>[]) {}
   db = new DatabaseSync(':memory:');
   sockets: ServerSocket[] = [];
+  plans: Plan[] = [];
   storage = {
-    sql: sqlStorage(this.db),
+    sql: sqlStorage(this.db, this.plans),
     transactionSync: <T>(fn: () => T): T => {
       this.db.exec('BEGIN');
       try {
@@ -72,7 +78,7 @@ class FakeCtx {
       }
     },
     deleteAll: async () => {
-      for (const t of ['records', 'kv', 'ops']) this.db.exec(`DELETE FROM ${t}`);
+      for (const t of ['records', 'kv', 'ops', 'done_at', 'card_links']) this.db.exec(`DELETE FROM ${t}`);
     },
     deleteAlarm: async () => {},
     setAlarm: async () => {},
@@ -116,6 +122,14 @@ export class FakeServer {
       b = { board: new Board(ctx as never, env as never), ctx };
       this.boards.set(id, b);
     }
+    return b.board as import('../worker/src/board').Board;
+  }
+
+  /** The board woken again after sleeping: a new object on the same storage. */
+  async reopen(id: string) {
+    const b = this.boards.get(id)!;
+    const { Board } = await import('../worker/src/board');
+    b.board = new Board(b.ctx as never, { DB: this.d1.d1 } as never);
     return b.board as import('../worker/src/board').Board;
   }
 

@@ -116,6 +116,8 @@ const MINUTE = 60_000;
 /** Edits to the same field of a card by the same person this close together log as one. */
 const COALESCE_MS = 10 * 60_000;
 const COALESCED: LogAction[] = ['renamed', 'described', 'changed'];
+/** How many changes back an edit looks for the log entry it may update. */
+const LOOK_BACK = 50;
 
 /** What a `put` came to: per record, kept (with what was stored when it differs), conflicting or refused. */
 interface PutResult {
@@ -136,6 +138,8 @@ export class Board extends DurableObject<Env> {
   /** Rows and bytes kept, read once from kv `usage` and written back with each transaction (tx()). */
   private usage: { rows: number; bytes: number } | null = null;
   private usageChanged = false;
+  /** Whether card_links has every card in it (filled once for boards from before it). */
+  private linked = false;
   /** Counts in the current minute, for the limits above (kept in memory: they start again when the board sleeps). */
   private rates = new Map<string, { start: number; n: number }>();
   private socketRates = new WeakMap<WebSocket, { start: number; n: number }>();
@@ -150,6 +154,9 @@ export class Board extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS done_at (card TEXT PRIMARY KEY, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS card_links (rel TEXT NOT NULL, to_id TEXT NOT NULL, card TEXT NOT NULL,
+        PRIMARY KEY (rel, to_id, card));
+      CREATE INDEX IF NOT EXISTS comments_card ON records (json_extract(data, '$.cardId')) WHERE kind = 'comment';
     `);
     // Keep-alives are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
@@ -405,10 +412,11 @@ export class Board extends DurableObject<Env> {
       board: { id: this.boardId() ?? '', name: b?.name ?? '', hue: b?.hue ?? 'slate' },
       members: new Map(this.all('member').map((m) => [m.userId, m])),
       status: this.get('field', 'status') ?? undefined,
-      cards: () => this.all('card'),
+      waiting: (id) => this.linkedCards('dep', id),
+      card: (id) => this.get('card', id),
       commenters: (id) =>
         this.sql
-          .exec<{ u: string }>("SELECT DISTINCT json_extract(data, '$.userId') AS u FROM records WHERE kind = 'comment' AND data IS NOT NULL AND json_extract(data, '$.cardId') = ? AND json_extract(data, '$.deleted') IS NULL", id)
+          .exec<{ u: string }>("SELECT json_extract(data, '$.userId') AS u FROM records WHERE kind = 'comment' AND json_extract(data, '$.cardId') = ? AND data IS NOT NULL AND json_extract(data, '$.deleted') IS NULL", id)
           .toArray()
           .map((r) => r.u),
       actor,
@@ -476,9 +484,14 @@ export class Board extends DurableObject<Env> {
     const rev = this.rev() + 1;
     const json = data == null ? null : JSON.stringify(data);
     const old = this.sql
-      .exec<{ n: number | null }>('SELECT LENGTH(data) AS n FROM records WHERE kind = ? AND key = ?', kind, key)
+      .exec<{ n: number | null; data: string | null }>(
+        `SELECT LENGTH(data) AS n${kind === 'card' ? ', data' : ''} FROM records WHERE kind = ? AND key = ?`,
+        kind,
+        key,
+      )
       .toArray()[0];
     this.used(old ? 0 : 1, (json?.length ?? 0) - (old?.n ?? 0));
+    if (kind === 'card') this.relink(key, old?.data ? (JSON.parse(old.data) as CardRec) : null, (data ?? null) as CardRec | null);
     this.sql.exec(
       'INSERT INTO records (kind, key, rev, data) VALUES (?, ?, ?, ?) ON CONFLICT (kind, key) DO UPDATE SET rev = excluded.rev, data = excluded.data',
       kind,
@@ -488,6 +501,61 @@ export class Board extends DurableObject<Env> {
     );
     this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('rev', ?)", String(rev));
     return { kind, key, rev, data: data ?? null };
+  }
+
+  // ---------- who's on each card, and what it waits on ----------
+
+  /** A card's links as `rel to_id`: its people and the cards it waits on. */
+  private static links(c: CardRec | null): Set<string> {
+    if (!c) return new Set();
+    return new Set([...c.assignees.map((u) => `person ${u}`), ...(c.deps ?? []).map((d) => `dep ${d}`)]);
+  }
+
+  /**
+   * Keep card_links in step with a card being written, so finding someone's cards or the cards
+   * waiting on one reads just those, never every card. Call before the record itself changes.
+   */
+  private relink(card: string, before: CardRec | null, after: CardRec | null): void {
+    this.fillLinks();
+    const was = Board.links(before);
+    const now = Board.links(after);
+    for (const l of was)
+      if (!now.has(l)) {
+        const [rel, to] = l.split(' ');
+        this.sql.exec('DELETE FROM card_links WHERE rel = ? AND to_id = ? AND card = ?', rel, to, card);
+      }
+    for (const l of now)
+      if (!was.has(l)) {
+        const [rel, to] = l.split(' ');
+        this.sql.exec('INSERT OR IGNORE INTO card_links (rel, to_id, card) VALUES (?, ?, ?)', rel, to, card);
+      }
+  }
+
+  /** Boards from before card_links read their cards once to fill it. */
+  private fillLinks(): void {
+    if (this.linked) return;
+    if (!this.sql.exec("SELECT 1 FROM kv WHERE k = 'links'").toArray().length) {
+      for (const c of this.all('card'))
+        for (const l of Board.links(c)) {
+          const [rel, to] = l.split(' ');
+          this.sql.exec('INSERT OR IGNORE INTO card_links (rel, to_id, card) VALUES (?, ?, ?)', rel, to, c.id);
+        }
+      this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('links', '1')");
+    }
+    this.linked = true;
+  }
+
+  /** The cards with a link to `to`: a person's cards, or the cards waiting on a card. */
+  private linkedCards(rel: 'person' | 'dep', to: string): CardRec[] {
+    this.fillLinks();
+    return this.sql
+      .exec<{ data: string }>(
+        "SELECT r.data FROM card_links l JOIN records r ON r.kind = 'card' AND r.key = l.card WHERE l.rel = ? AND l.to_id = ? AND r.data IS NOT NULL",
+        rel,
+        to,
+      )
+      .toArray()
+      .map((r) => JSON.parse(r.data));
   }
 
   // ---------- what the board keeps ----------
@@ -547,8 +615,13 @@ export class Board extends DurableObject<Env> {
       else this.sql.exec('DELETE FROM done_at WHERE card = ?', cardId);
     }
     if (COALESCED.includes(e.action) && cardId) {
+      // Newest first along the rev index, a few changes back at most: by kind it would read and
+      // sort every log entry the board has, on each edit (a big board spent the day's reads so).
       const last = this.sql
-        .exec<{ key: string; data: string }>("SELECT key, data FROM records WHERE kind = 'log' ORDER BY rev DESC LIMIT 1")
+        .exec<{ key: string; data: string }>(
+          "SELECT key, data FROM records INDEXED BY records_rev WHERE rev > ? AND kind = 'log' ORDER BY rev DESC LIMIT 1",
+          this.rev() - LOOK_BACK,
+        )
         .toArray()[0];
       const prev = last ? (JSON.parse(last.data) as LogRec) : null;
       if (
@@ -903,6 +976,8 @@ export class Board extends DurableObject<Env> {
     this.tx(() => {
       if (this.boardId()) return;
       this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('id', ?)", id);
+      // A new board keeps done_at and card_links from the start: nothing to fill from older records.
+      this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('done_at', '1'), ('links', '1')");
       this.write('board', 'main', board);
       for (const f of DEFAULT_FIELDS) this.write('field', f.id, f);
       this.write('member', creator.userId, creator);
@@ -974,6 +1049,7 @@ export class Board extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets()) ws.close(4003, 'Board deleted');
     await this.ctx.storage.deleteAll();
     this.usage = null;
+    this.linked = false;
   }
 
   /** Tonight's copy of the board's text: a first line about it, then a record to a line. False when there's no board. */
@@ -1032,10 +1108,10 @@ export class Board extends DurableObject<Env> {
     if (!board || !id || !this.get('member', userId)) return [];
     const status = this.get('field', 'status') ?? undefined;
     const done = optionWithRole(status, 'completed');
-    const cards = this.all('card').filter(
+    const cards = this.linkedCards('person', userId).filter(
       (c) => !c.archived && c.assignees.includes(userId) && (typeof c.values.start === 'string' || typeof c.values.end === 'string'),
     );
-    const doneAt = done ? this.completedAt(done.label) : new Map();
+    const doneAt = done ? this.completedAt(done.label) : () => null;
     const out: ElasticCard[] = [];
     for (const c of cards) {
       const start = typeof c.values.start === 'string' ? c.values.start : null;
@@ -1052,7 +1128,7 @@ export class Board extends DurableObject<Env> {
         status: { label: opt?.label ?? null, role: opt?.role ?? null },
         myDone: c.done[userId] ?? null,
         completed,
-        completedAt: completed ? (doneAt.get(c.id) ?? null) : null,
+        completedAt: completed ? doneAt(c.id) : null,
         url: `${appUrl.replace(/\/?$/, '/')}?card=${id}/${c.id}`,
       });
     }
@@ -1060,7 +1136,7 @@ export class Board extends DurableObject<Env> {
   }
 
   /** When each card last became Completed. Boards from before this was kept read their log once. */
-  private completedAt(label: string): Map<string, number> {
+  private completedAt(label: string): (card: string) => number | null {
     if (!this.sql.exec("SELECT 1 FROM kv WHERE k = 'done_at'").toArray().length) {
       for (const r of this.sql
         .exec<{ data: string }>("SELECT data FROM records WHERE kind = 'log' AND data IS NOT NULL AND json_extract(data, '$.action') = 'status' ORDER BY rev")
@@ -1070,7 +1146,7 @@ export class Board extends DurableObject<Env> {
       }
       this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('done_at', '1')");
     }
-    return new Map(this.sql.exec<{ card: string; at: number }>('SELECT card, at FROM done_at').toArray().map((r) => [r.card, r.at]));
+    return (card) => this.sql.exec<{ at: number }>('SELECT at FROM done_at WHERE card = ?', card).toArray()[0]?.at ?? null;
   }
 
   /**

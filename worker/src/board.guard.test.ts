@@ -218,3 +218,72 @@ describe('a session that was ended', () => {
     expect(ws.deserializeAttachment()).toMatchObject({ role: 'admin', session: 'h1' });
   });
 });
+
+describe('reads on a big board', () => {
+  it("edits a card without reading the whole log", async () => {
+    // A board with many cards and log entries, each card described once.
+    const many = Array.from({ length: 200 }, (_, i) => card(`k${i}`, { desc: `first ${i}` }));
+    for (let i = 0; i < many.length; i += 50)
+      await put('bob', 'member', many.slice(i, i + 50).map((c) => ({ kind: 'card', key: c.id, data: c })));
+    const logs = () => Number(ctx().storage.sql.exec("SELECT COUNT(*) AS n FROM records WHERE kind = 'log'").toArray()[0].n);
+    const before = logs();
+    expect(before).toBeGreaterThan(200);
+
+    ctx().plans.length = 0;
+    await put('bob', 'member', [{ kind: 'card', key: 'k7', data: card('k7', { desc: 'second' }) }]);
+    await put('bob', 'member', [{ kind: 'card', key: 'k7', data: card('k7', { desc: 'third' }) }]);
+    // The second edit updated the first's entry, as typing does.
+    expect(logs()).toBe(before + 1);
+    expect(wholeReads()).toEqual([]);
+  });
+
+  it("finds someone's cards, the cards waiting on one and a card's commenters without reading every card or comment", async () => {
+    const many = Array.from({ length: 200 }, (_, i) => card(`k${i}`));
+    for (let i = 0; i < many.length; i += 50)
+      await put('bob', 'member', many.slice(i, i + 50).map((c) => ({ kind: 'card', key: c.id, data: c })));
+    const on = { assignees: ['bob'], values: { end: '2026-12-01' } };
+    await put('bob', 'member', [
+      { kind: 'card', key: 'k0', data: card('k0', on) },
+      { kind: 'card', key: 'k1', data: card('k1', { ...on, assignees: ['bob', 'ann'], deps: ['k0'] }) },
+    ]);
+    await put('ann', 'admin', [{ kind: 'comment', key: 'm1', data: { id: 'm1', cardId: 'k3', userId: 'ann', text: 'one', at: Date.now() } }]);
+    await server.idle();
+    server.d1.db.exec('DELETE FROM notes');
+
+    ctx().plans.length = 0;
+    // Completing k0 lets k1 go ahead; a new comment on k3; and what Elastic reads for bob.
+    await put('bob', 'member', [{ kind: 'card', key: 'k0', data: card('k0', { ...on, done: { bob: Date.now() } }) }]);
+    await put('bob', 'member', [{ kind: 'comment', key: 'm2', data: { id: 'm2', cardId: 'k3', userId: 'bob', text: 'two', at: Date.now() } }]);
+    const mine = await (await server.board('b1')).myCards('bob', 'https://x/');
+    await server.idle();
+
+    expect(mine.map((c) => c.id).sort()).toEqual(['k0', 'k1']);
+    expect(mine.find((c) => c.id === 'k0')?.completedAt).toBeTruthy();
+    // Ann is on the card that was waiting, and commented on k3 before Bob.
+    const anns = (server.d1.db.prepare("SELECT kind FROM notes WHERE user_id = 'ann'").all() as { kind: string }[]).map((n) => n.kind);
+    expect(anns).toEqual(expect.arrayContaining(['unblocked', 'comment']));
+    expect(wholeReads()).toEqual([]);
+    expect(ctx().plans.some((p) => p.plan.includes('comments_card'))).toBe(true);
+  });
+
+  it('keeps its links right as people and waits change, and fills them once for an older board', async () => {
+    const b = await server.board('b1');
+    const on = { assignees: ['bob'], values: { end: '2026-12-01' } };
+    await put('bob', 'member', [{ kind: 'card', key: 'k1', data: card('k1', on) }]);
+    await put('bob', 'member', [{ kind: 'card', key: 'k2', data: card('k2', on) }]);
+    expect((await b.myCards('bob', 'https://x/')).map((c) => c.id).sort()).toEqual(['k1', 'k2']);
+    await put('bob', 'member', [{ kind: 'card', key: 'k2', data: card('k2', { ...on, assignees: [] }) }]);
+    expect((await b.myCards('bob', 'https://x/')).map((c) => c.id)).toEqual(['k1']);
+    // As a board from before the links: they're filled from its cards, once.
+    ctx().storage.sql.exec('DELETE FROM card_links');
+    ctx().storage.sql.exec("DELETE FROM kv WHERE k = 'links'");
+    const fresh = await server.reopen('b1');
+    expect((await fresh.myCards('bob', 'https://x/')).map((c) => c.id)).toEqual(['k1']);
+  });
+});
+
+/** Queries that read a whole table, or every card. */
+const wholeReads = () =>
+  ctx().plans.filter(
+    (p) => /TEMP B-TREE|SCAN records(?! USING)/.test(p.plan) || (/FROM records WHERE kind = \? AND data IS NOT NULL$/.test(p.query) && p.args[0] === 'card'),
+  );

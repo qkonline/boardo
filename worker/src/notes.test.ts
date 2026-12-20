@@ -35,7 +35,8 @@ const ctx = (actor: string | null, cards: CardRec[] = []): NoteCtx => ({
   board: { id: 'b1', name: 'Launch', hue: 'cyan' },
   members,
   status,
-  cards: () => cards,
+  waiting: (id) => cards.filter((c) => c.deps?.includes(id)),
+  card: (id) => cards.find((c) => c.id === id) ?? null,
   actor,
   now: 5,
 });

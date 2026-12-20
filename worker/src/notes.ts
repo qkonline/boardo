@@ -24,8 +24,10 @@ export interface NoteCtx {
   board: { id: string; name: string; hue: string };
   members: Map<string, MemberRec>;
   status?: FieldRec;
-  /** Every card on the board (asked for only when a card is completed). */
-  cards: () => CardRec[];
+  /** The cards waiting on a card (asked for only when a card is completed). */
+  waiting: (cardId: string) => CardRec[];
+  /** One card, by id. */
+  card: (id: string) => CardRec | null;
   /** Who has commented on a card (asked for only when there's a new comment). */
   commenters?: (cardId: string) => Iterable<string>;
   /** Who made the change; null when nobody did (it happened by itself). */
@@ -81,11 +83,9 @@ export function cardNotes(before: CardRec | null, after: CardRec, ctx: NoteCtx):
   if (status !== (before.values.status ?? null)) {
     if (done && status === done.id) {
       for (const u of told) add(u, after, 'completed', { by: null });
-      const all = ctx.cards();
-      const byId = new Map(all.map((c) => [c.id, c]));
-      for (const w of all) {
+      for (const w of ctx.waiting(after.id)) {
         if (w.archived || w.id === after.id || !w.deps?.includes(after.id)) continue;
-        if (!w.deps.every((d) => d === after.id || byId.get(d)?.values.status === done.id)) continue;
+        if (!w.deps.every((d) => d === after.id || ctx.card(d)?.values.status === done.id)) continue;
         for (const u of audience(w)) add(u, w, 'unblocked', { dep: after.title, by: null });
       }
     } else {

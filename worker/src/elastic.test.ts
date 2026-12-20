@@ -11,6 +11,12 @@ function put(b: string, kind: string, key: string, data: unknown) {
   const rev = Number(ctx.storage.sql.exec("SELECT v FROM kv WHERE k = 'rev'").toArray()[0].v) + 1;
   ctx.storage.sql.exec('INSERT OR REPLACE INTO records (kind, key, rev, data) VALUES (?, ?, ?, ?)', kind, key, rev, JSON.stringify(data));
   ctx.storage.sql.exec("UPDATE kv SET v = ? WHERE k = 'rev'", String(rev));
+  // As write() keeps them: who's on the card and what it waits on.
+  if (kind === 'card') {
+    const c = data as CardRec;
+    for (const [rel, to] of [...c.assignees.map((u) => ['person', u]), ...(c.deps ?? []).map((d) => ['dep', d])])
+      ctx.storage.sql.exec('INSERT OR IGNORE INTO card_links (rel, to_id, card) VALUES (?, ?, ?)', rel, to, key);
+  }
 }
 
 const card = (id: string, extra: Partial<CardRec> = {}): CardRec => ({
